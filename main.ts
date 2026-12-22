@@ -45,6 +45,10 @@ const REBALANCE_EVERY = 18;
 const MAX_POSITIONS = 5;
 const TARGET_WEIGHT = 0.19;
 const ENTRY_SCORE = 0.002;
+// Hysteresis: a held symbol only has to stay above this lower bar to remain
+// in the target, so a marginal dip below ENTRY_SCORE does not force a
+// sell/rebuy round trip (and its price impact) at the next rebalance.
+const HOLD_SCORE = -0.001;
 const IMPACT_PENALTY = 0.5;
 const DEPTH_FRACTION = 0.0009;
 const TRAIL_STOP = 0.035;
@@ -104,8 +108,11 @@ function score(state: BarsState, symbol: string, seq: number, equityUsdc: number
 /** Buy order for `symbol` at target weight, depth- and cash-capped, or null. */
 function buyOrder(state: BarsState, symbol: string, equityUsdc: number, cashUsdc: number): OrderInput | null {
   const depth = state.depthAt(symbol);
-  if (!depth) return null;
+  // Guard: an empty depth array would make Math.min(...) === Infinity and
+  // silently drop the impact cap below, so refuse to size such a buy.
+  if (!depth || depth.length === 0) return null;
   const shallowestUsdc = Math.min(...depth.map((d) => Number(d) / 1e6));
+  if (!Number.isFinite(shallowestUsdc) || shallowestUsdc <= 0) return null;
   const weightRoomUsdc = Number(state.weightRoom(symbol)) / 1e6;
   const usdc = Math.min(TARGET_WEIGHT * equityUsdc, DEPTH_FRACTION * shallowestUsdc, weightRoomUsdc, cashUsdc * 0.98);
   if (usdc < 50) return null;
@@ -179,7 +186,10 @@ await runBars({
       med12.sort((a, b) => a - b);
       const median12 = med12.length ? med12[Math.floor(med12.length / 2)]! : 0;
       const slots = median12 < REGIME_MEDIAN_12H ? 2 : MAX_POSITIONS;
-      const target = scored.filter((x) => x.s > ENTRY_SCORE).slice(0, slots).map((x) => x.symbol);
+      const target = scored
+        .filter((x) => x.s > (state.positions.has(x.symbol) ? HOLD_SCORE : ENTRY_SCORE))
+        .slice(0, slots)
+        .map((x) => x.symbol);
       const targetSet = new Set(target);
 
       for (const [symbol, pos] of state.positions) {
